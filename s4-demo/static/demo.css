@@ -1,0 +1,105 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: #0b0d10;
+  color: #e6e6e6;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+header {
+  padding: 18px 24px;
+  background: linear-gradient(180deg, #11141a 0%, #0b0d10 100%);
+  border-bottom: 1px solid #1d2026;
+}
+header h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: 0.3px; }
+header .sub { margin-top: 6px; font-size: 12px; }
+header .pill {
+  display: inline-block; margin-right: 8px; padding: 2px 8px;
+  background: #1d2026; border-radius: 10px; color: #a9b0bb; font-size: 11px;
+}
+.dim { color: #7a818c; }
+code { background: #1d2026; padding: 1px 5px; border-radius: 3px; font-size: 11px; }
+
+main {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr 1fr;
+  gap: 1px;
+  background: #1d2026;
+  height: calc(100vh - 69px);
+}
+section {
+  background: #0b0d10;
+  padding: 16px 18px;
+  overflow: auto;
+}
+section h2 { margin: 0 0 12px; font-size: 14px; letter-spacing: 0.5px; text-transform: uppercase; color: #cfd3da; }
+section h2 small { font-weight: normal; color: #7a818c; text-transform: none; letter-spacing: 0; }
+section h3 { margin: 18px 0 6px; font-size: 12px; text-transform: uppercase; color: #7a818c; letter-spacing: 0.5px; }
+
+.principal { background: #0f1218; }
+.target    { background: #0a0a0c; }
+.attacker  { background: #120a0a; }
+
+.controls { display: flex; gap: 8px; margin-bottom: 10px; }
+.controls button {
+  background: #2461ff; color: white; border: 0;
+  padding: 8px 14px; border-radius: 4px; cursor: pointer;
+  font: inherit; font-weight: 600;
+}
+.controls button:disabled { background: #2a2f3a; color: #7a818c; cursor: not-allowed; }
+.controls button.ghost { background: transparent; border: 1px solid #262a33; color: #a9b0bb; font-weight: 500; }
+
+.note {
+  margin: 4px 0 14px; padding: 8px 10px;
+  background: #11141a; border-left: 3px solid #2461ff; color: #c3c8d0;
+  font-size: 12px; border-radius: 0 3px 3px 0;
+}
+
+.pending { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
+.pending .placeholder {
+  color: #7a818c; font-size: 12px; padding: 10px;
+  border: 1px dashed #262a33; border-radius: 4px; text-align: center;
+}
+.p-card {
+  background: #1a1410; border: 1px solid #5c4a1a; border-radius: 4px;
+  padding: 10px 12px; animation: pulseIn 0.25s ease-out;
+}
+@keyframes pulseIn {
+  from { transform: scale(0.98); opacity: 0.0; }
+  to   { transform: scale(1);    opacity: 1.0; }
+}
+.p-card .pc-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.p-card .pc-id { color: #ffb95c; font-weight: 600; font-size: 12px; }
+.p-card .pc-type { color: #ffb95c; font-size: 11px; background: #2a1f10; padding: 1px 6px; border-radius: 8px; }
+.p-card .pc-body { color: #e6e6e6; font-size: 13px; margin-bottom: 8px; }
+.p-card .pc-actions { display: flex; gap: 8px; }
+.p-card .pc-actions button {
+  flex: 1; padding: 6px 8px; border-radius: 4px; border: 0;
+  cursor: pointer; font: inherit; font-weight: 600; font-size: 12px;
+}
+.p-card .pc-approve { background: #1f6e2c; color: white; }
+.p-card .pc-deny    { background: #8e2a2a; color: white; }
+.p-card .pc-actions button:disabled { opacity: 0.5; cursor: default; }
+.p-card-approve { border-color: #2a7a2a; background: #0e1810; }
+.p-card-deny    { border-color: #7a2a2a; background: #180e0e; }
+
+.log {
+  font: 12px/1.5 "SF Mono", "Consolas", "Menlo", monospace;
+  background: #06080a; color: #c3c8d0;
+  border: 1px solid #1d2026; border-radius: 4px;
+  padding: 8px 10px; height: 46vh; overflow-y: auto;
+}
+.log-principal { background: #080a0e; }
+.log-target    { background: #050505; color: #b5d2b5; }
+.log-attacker  { background: #0a0404; color: #e8b5b5; }
+
+.log .row { display: grid; grid-template-columns: 90px 170px 1fr; gap: 8px; padding: 2px 0; }
+.log .row .t { color: #555c66; }
+.log .row .tag { color: #7a818c; }
+.log .row .m { white-space: pre-wrap; word-break: break-word; }
+
+.log .lvl-ok .m   { color: #7bdc8a; }
+.log .lvl-warn .m { color: #ffb95c; }
+.log .lvl-bad .m  { color: #ff6464; font-weight: 600; }
+.log .lvl-warn .tag { color: #ffb95c; }
+.log .lvl-bad .tag  { color: #ff6464; }
+.log .lvl-ok .tag   { color: #7bdc8a; }

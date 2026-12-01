@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S4 — Follow-up intent approval discarded (V8)</title>
+<link rel="stylesheet" href="/static/demo.css">
+</head>
+<body>
+<header>
+  <h1>Scenario 4 — <span class="dim">Principal's DENY on a follow-up intent is silently discarded</span></h1>
+  <div class="sub">
+    <span class="pill">HOP authgrants</span>
+    <span class="pill">V8</span>
+    <span class="pill">INV-E · INV-G</span>
+    <span class="pill">principal.go:115-116</span>
+  </div>
+</header>
+
+<main>
+  <section class="principal">
+    <h2>Principal <small>(the operator approving intents)</small></h2>
+
+    <div class="controls">
+      <button type="button" id="start-btn">Start scenario</button>
+      <button type="button" id="reset-btn" class="ghost">Reset</button>
+    </div>
+
+    <div class="note">
+      When the delegate sends an intent on an already-open tube, the principal's
+      <code>checkIntent</code> is still invoked — but its return value is thrown
+      away. You will see a DENY you clicked being ignored by the target.
+    </div>
+
+    <h3>Pending approvals</h3>
+    <div id="pending" class="pending">
+      <div class="placeholder">No pending approvals.</div>
+    </div>
+
+    <h3>Principal event log</h3>
+    <div id="log-principal" class="log log-principal"></div>
+  </section>
+
+  <section class="target">
+    <h2>Target server <small>(stores the grants)</small></h2>
+    <div id="log-target" class="log log-target"></div>
+  </section>
+
+  <section class="attacker">
+    <h2>Delegate / Attacker <small>(sends intents, reads responses)</small></h2>
+    <div id="log-attacker" class="log log-attacker"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  const logs = {
+    principal: document.getElementById('log-principal'),
+    target:    document.getElementById('log-target'),
+    attacker:  document.getElementById('log-attacker'),
+  };
+  const pendingEl = document.getElementById('pending');
+
+  function appendLog(stream, ev) {
+    const row = document.createElement('div');
+    row.className = 'row lvl-' + (ev.level || 'info');
+    row.innerHTML =
+      '<span class="t">' + ev.time + '</span>' +
+      '<span class="tag">[' + ev.tag + ']</span>' +
+      '<span class="m"></span>';
+    row.querySelector('.m').textContent = ev.message;
+    const el = logs[stream];
+    if (!el) return;
+    el.appendChild(row);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function renderPending() {
+    const cards = pendingEl.querySelectorAll('.p-card');
+    if (cards.length === 0) {
+      pendingEl.innerHTML = '<div class="placeholder">No pending approvals.</div>';
+    }
+  }
+
+  function addPending(payload) {
+    pendingEl.querySelector('.placeholder')?.remove();
+    const card = document.createElement('div');
+    card.className = 'p-card';
+    card.dataset.id = payload.id;
+    card.innerHTML =
+      '<div class="pc-hdr">' +
+        '<span class="pc-id">intent #' + payload.id + '</span>' +
+        '<span class="pc-type">' + payload.type + '</span>' +
+      '</div>' +
+      '<div class="pc-body">delegate requests cmd=<code>' + payload.cmd + '</code></div>' +
+      '<div class="pc-actions">' +
+        '<button class="pc-approve">Approve</button>' +
+        '<button class="pc-deny">Deny</button>' +
+      '</div>';
+    card.querySelector('.pc-approve').addEventListener('click', () => resolve(payload.id, 'approve'));
+    card.querySelector('.pc-deny').addEventListener('click', () => resolve(payload.id, 'deny'));
+    pendingEl.appendChild(card);
+  }
+
+  async function resolve(id, action) {
+    const card = pendingEl.querySelector('.p-card[data-id="' + id + '"]');
+    if (card) {
+      card.querySelectorAll('button').forEach(b => b.disabled = true);
+      card.classList.add('p-card-' + action);
+    }
+    await fetch('/api/approvals/' + id + '/' + action, { method: 'POST' });
+  }
+
+  function removePending(id) {
+    const card = pendingEl.querySelector('.p-card[data-id="' + id + '"]');
+    if (card) card.remove();
+    renderPending();
+  }
+
+  const es = new EventSource('/events');
+  es.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (ev.level === 'pending') {
+        try { addPending(JSON.parse(ev.message)); } catch {}
+        return;
+      }
+      if (ev.level === 'resolved') {
+        try { removePending(JSON.parse(ev.message).id); } catch {}
+        return;
+      }
+      appendLog(ev.stream, ev);
+    } catch {}
+  };
+  es.onerror = () => { /* auto-reconnect */ };
+
+  document.getElementById('start-btn').addEventListener('click', async () => {
+    document.getElementById('start-btn').disabled = true;
+    await fetch('/api/scenario/start', { method: 'POST' });
+  });
+
+  document.getElementById('reset-btn').addEventListener('click', async () => {
+    await fetch('/api/reset', { method: 'POST' });
+    Object.values(logs).forEach(el => el.innerHTML = '');
+    pendingEl.innerHTML = '<div class="placeholder">No pending approvals.</div>';
+    document.getElementById('start-btn').disabled = false;
+  });
+})();
+</script>
+</body>
+</html>

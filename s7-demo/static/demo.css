@@ -1,0 +1,94 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: #0b0d10;
+  color: #e6e6e6;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+header {
+  padding: 18px 24px;
+  background: linear-gradient(180deg, #11141a 0%, #0b0d10 100%);
+  border-bottom: 1px solid #1d2026;
+}
+header h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: 0.3px; }
+header .sub { margin-top: 6px; font-size: 12px; }
+header .pill {
+  display: inline-block; margin-right: 8px; padding: 2px 8px;
+  background: #1d2026; border-radius: 10px; color: #a9b0bb; font-size: 11px;
+}
+.dim { color: #7a818c; }
+
+main {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr 1fr;
+  gap: 1px;
+  background: #1d2026;
+  height: calc(100vh - 69px);
+}
+section {
+  background: #0b0d10;
+  padding: 16px 18px;
+  overflow: auto;
+}
+section h2 { margin: 0 0 12px; font-size: 14px; letter-spacing: 0.5px; text-transform: uppercase; color: #cfd3da; }
+section h2 small { font-weight: normal; color: #7a818c; text-transform: none; letter-spacing: 0; }
+section h3 { margin: 18px 0 6px; font-size: 12px; text-transform: uppercase; color: #7a818c; letter-spacing: 0.5px; }
+
+.principal { background: #0f1218; }
+.target    { background: #0a0a0c; }
+.attacker  { background: #120a0a; }
+
+form#mint-form { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px 10px; margin-bottom: 10px; }
+form#mint-form label { font-size: 11px; color: #a9b0bb; text-transform: uppercase; letter-spacing: 0.4px; display: block; }
+form#mint-form input, form#mint-form select {
+  display: block; width: 100%; margin-top: 3px;
+  background: #1d2026; color: #e6e6e6; border: 1px solid #262a33;
+  padding: 6px 8px; border-radius: 4px; font: inherit;
+}
+form#mint-form input:disabled, form#mint-form select:disabled { opacity: 0.6; }
+form#mint-form button {
+  grid-column: span 1; background: #2461ff; color: white;
+  border: 0; padding: 8px 10px; border-radius: 4px; cursor: pointer;
+  font: inherit; font-weight: 600;
+}
+form#mint-form button:disabled { background: #2a2f3a; color: #7a818c; cursor: not-allowed; }
+form#mint-form button.ghost { background: transparent; border: 1px solid #262a33; color: #a9b0bb; font-weight: 500; }
+form#mint-form button#attack-btn { background: #a2342f; }
+form#mint-form button#attack-btn:disabled { background: #2a2f3a; color: #7a818c; }
+
+.note {
+  margin: 4px 0 14px; padding: 8px 10px;
+  background: #11141a; border-left: 3px solid #2461ff; color: #c3c8d0;
+  font-size: 12px; border-radius: 0 3px 3px 0;
+}
+
+.grants { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.grants .placeholder { color: #7a818c; font-size: 12px; padding: 10px; border: 1px dashed #262a33; border-radius: 4px; text-align: center; }
+.grant { background: #11141a; border: 1px solid #262a33; border-radius: 4px; padding: 10px 12px; }
+.grant .g-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.grant .g-badge { background: #2461ff; color: white; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; letter-spacing: 0.3px; }
+.grant .g-status { color: #3dd46a; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; }
+.grant .g-body { color: #cfd3da; font-size: 12px; }
+.grant code { background: #1d2026; padding: 1px 5px; border-radius: 3px; font-size: 11px; }
+
+.log {
+  font: 12px/1.5 "SF Mono", "Consolas", "Menlo", monospace;
+  background: #06080a; color: #c3c8d0;
+  border: 1px solid #1d2026; border-radius: 4px;
+  padding: 8px 10px; height: 60vh; overflow-y: auto;
+}
+.log-principal { background: #080a0e; }
+.log-target    { background: #050505; color: #b5d2b5; }
+.log-attacker  { background: #0a0404; color: #e8b5b5; }
+
+.log .row { display: grid; grid-template-columns: 90px 170px 1fr; gap: 8px; padding: 2px 0; }
+.log .row .t { color: #555c66; }
+.log .row .tag { color: #7a818c; }
+.log .row .m { white-space: pre-wrap; word-break: break-word; }
+
+.log .lvl-ok .m   { color: #7bdc8a; }
+.log .lvl-warn .m { color: #ffb95c; }
+.log .lvl-bad .m  { color: #ff6464; font-weight: 600; }
+.log .lvl-warn .tag { color: #ffb95c; }
+.log .lvl-bad .tag  { color: #ff6464; }
+.log .lvl-ok .tag   { color: #7bdc8a; }

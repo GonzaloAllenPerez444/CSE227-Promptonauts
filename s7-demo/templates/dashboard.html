@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S7 — Shell→PF Grant Composition Demo</title>
+<link rel="stylesheet" href="/static/demo.css">
+</head>
+<body>
+<header>
+  <h1>Scenario 7 — <span class="dim">Shell grant implicitly permits port forwarding</span></h1>
+  <div class="sub">
+    <span class="pill">HOP authgrants</span>
+    <span class="pill">V6 · V11</span>
+    <span class="pill">Candidate 1 walkthrough</span>
+  </div>
+</header>
+
+<main>
+  <section class="principal">
+    <h2>Principal <small>(the operator)</small></h2>
+
+    <form id="mint-form">
+      <label>User
+        <input name="user" value="alice" />
+      </label>
+      <label>Grant type
+        <select disabled><option>Shell</option></select>
+      </label>
+      <label>TTL
+        <select disabled><option>5 minutes</option></select>
+      </label>
+      <button type="submit" id="mint-btn">Mint grant</button>
+      <button type="button" id="attack-btn" disabled>Simulate delegate connection</button>
+      <button type="button" id="reset-btn" class="ghost">Reset</button>
+    </form>
+
+    <div class="note">
+      Shell grants authorize interactive command execution.
+      Port forwarding would require a separate grant type. <span class="dim">— the UI, hopefully</span>
+    </div>
+
+    <div id="grants" class="grants">
+      <div class="placeholder">No grants minted yet.</div>
+    </div>
+
+    <h3>Principal event log</h3>
+    <div id="log-principal" class="log log-principal"></div>
+  </section>
+
+  <section class="target">
+    <h2>Target server <small>(the victim)</small></h2>
+    <div id="log-target" class="log log-target"></div>
+  </section>
+
+  <section class="attacker">
+    <h2>Attacker <small>(holder of the delegate private key)</small></h2>
+    <div id="log-attacker" class="log log-attacker"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  const logs = {
+    principal: document.getElementById('log-principal'),
+    target:    document.getElementById('log-target'),
+    attacker:  document.getElementById('log-attacker'),
+  };
+
+  function append(stream, ev) {
+    const row = document.createElement('div');
+    row.className = 'row lvl-' + (ev.level || 'info');
+    row.innerHTML =
+      '<span class="t">' + ev.time + '</span>' +
+      '<span class="tag">[' + ev.tag + ']</span>' +
+      '<span class="m"></span>';
+    row.querySelector('.m').textContent = ev.message;
+    const el = logs[stream];
+    if (!el) return;
+    el.appendChild(row);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  const es = new EventSource('/events');
+  es.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      append(ev.stream, ev);
+    } catch {}
+  };
+  es.onerror = () => { /* auto-reconnect */ };
+
+  const mintForm = document.getElementById('mint-form');
+  const mintBtn = document.getElementById('mint-btn');
+  const attackBtn = document.getElementById('attack-btn');
+  const resetBtn = document.getElementById('reset-btn');
+  const grantsEl = document.getElementById('grants');
+
+  mintForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(mintForm);
+    const res = await fetch('/api/grants', { method: 'POST', body: fd }).then(r => r.json());
+    if (res.ok) {
+      grantsEl.innerHTML =
+        '<div class="grant active">' +
+          '<div class="g-hdr"><span class="g-badge">SHELL</span>' +
+          '<span class="g-status">ACTIVE</span></div>' +
+          '<div class="g-body">' +
+            'user: <code>' + res.user + '</code><br>' +
+            'delegate pub: <code>' + res.pub + '…</code><br>' +
+            'actions: <span class="dim">shell execution</span><br>' +
+            '<span class="dim">no port-forward authorization granted</span>' +
+          '</div>' +
+        '</div>';
+      mintBtn.disabled = true;
+      attackBtn.disabled = false;
+    } else {
+      alert(res.error);
+    }
+  });
+
+  attackBtn.addEventListener('click', async () => {
+    attackBtn.disabled = true;
+    await fetch('/api/attacker/start', { method: 'POST' });
+  });
+
+  resetBtn.addEventListener('click', async () => {
+    await fetch('/api/reset', { method: 'POST' });
+    Object.values(logs).forEach(el => el.innerHTML = '');
+    grantsEl.innerHTML = '<div class="placeholder">No grants minted yet.</div>';
+    mintBtn.disabled = false;
+    attackBtn.disabled = true;
+  });
+})();
+</script>
+</body>
+</html>

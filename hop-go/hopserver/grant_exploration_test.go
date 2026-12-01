@@ -40,6 +40,24 @@ package hopserver
 //   C_F : # successful checkCmd on grants past ExpTime between drain
 //         and consumption (INV-B at the per-action layer)
 //
+// Phase A — paper-invariant findings (CHECK_PAPER_INV=1 to fail-fast; else
+// each firing is tagged and tallied, M1–M6 remain the only hard oracle):
+//   INV-A : addGrant produced a second live grant for same (user, pub,
+//           cmd, grantType). Duplicate-live uniqueness violated.
+//   INV-B : drainGrants returned a grant whose ExpTime had already
+//           passed at drain time. (Promotion of C_B from counter.)
+//   INV-F : a single session saw ≥ 2 successful checkCmd calls for the
+//           same cmd, i.e. multi-action from what paper calls a
+//           per-action grant. Downstream signature of INV-A at consume.
+//
+// Phase B — intent provenance & multi-target routing:
+//   INV-C : a grant was installed at target T but its originating
+//           Intent carried TargetSNI != T. Each trace spins up a pool
+//           of real HopServers (one per SNI) and the install op picks
+//           (intent SNI, install SNI) independently; the random stream
+//           produces a mismatch with low but tunable probability.
+//           See grant_exploration_phase_b_c_plan.md §B.
+//
 // Reproducibility: the RNG is math/rand/v2 PCG seeded by (seed, 0). Each
 // test logs the seed on failure; `-run TestExplorationReplaySeed` with
 // RANDOM_SEED=<n> deterministically rebuilds the trace.
@@ -62,10 +80,25 @@ import (
 
 // ---------- Shadow model ----------
 
+// targetSNI is the UTF-8 label of a target. We keep targets keyed by
+// string rather than certs.Name because certs.Name contains []byte
+// (not map-key-safe). An Intent built from a targetSNI calls
+// certs.RawStringName(string(sni)) to produce the wire form.
+type targetSNI string
+
 type shadowGrant struct {
 	grantType authgrants.GrantType
 	cmd       string // "" for shell
 	expTime   time.Time
+	prov      grantProvenance // Phase B: what the originating Intent claimed
+}
+
+// grantProvenance records the identity-bearing Intent fields that
+// matter for post-install invariants. Phase B uses intentSNI only;
+// Phase C fills in intentID once the real principal/target flow is
+// wired and we need to correlate approvals with installs.
+type grantProvenance struct {
+	intentSNI targetSNI
 }
 
 type shadowSession struct {
@@ -73,14 +106,24 @@ type shadowSession struct {
 	user    string
 	pub     keys.DHPublicKey
 	actions []shadowGrant
+	// originSNI is the SNI of the target the session was drawn from.
+	// checkCmd/checkShell are session-scoped, but keeping the SNI here
+	// means a Phase C extension can correlate session-level findings
+	// with target-level installs.
+	originSNI targetSNI
+	// cmdHits counts successful checkCmd(cmd) per cmd within this session.
+	// INV-F fires on the 2nd hit for any cmd.
+	cmdHits map[string]int
 }
 
 type shadowState struct {
-	// shadowAgMap mirrors srv.agMap per (user, pub) → slice of pending grants.
-	agMap map[string]map[keys.DHPublicKey][]shadowGrant
-	// keyStore mirrors srv.keyStore membership (presence boolean, since
-	// the real keystore is a set at this layer).
-	keyStore map[keys.DHPublicKey]bool
+	// agMapByTarget mirrors each per-SNI HopServer's agMap:
+	//   SNI → user → pub → []shadowGrant
+	// Phase B: the runner creates N real servers with distinct SNIs;
+	// every install op picks (intentSNI, installSNI) independently.
+	agMapByTarget map[targetSNI]map[string]map[keys.DHPublicKey][]shadowGrant
+	// keyStoreByTarget mirrors each per-SNI HopServer's keyStore.
+	keyStoreByTarget map[targetSNI]map[keys.DHPublicKey]bool
 	// live sessions drawn from drains
 	sessions []*shadowSession
 	nextID   int
@@ -93,14 +136,27 @@ type shadowState struct {
 
 func newShadowState() *shadowState {
 	return &shadowState{
-		agMap:    make(map[string]map[keys.DHPublicKey][]shadowGrant),
-		keyStore: make(map[keys.DHPublicKey]bool),
+		agMapByTarget:    make(map[targetSNI]map[string]map[keys.DHPublicKey][]shadowGrant),
+		keyStoreByTarget: make(map[targetSNI]map[keys.DHPublicKey]bool),
 	}
 }
 
-func (s *shadowState) bucket(user string, pub keys.DHPublicKey) []shadowGrant {
-	if u, ok := s.agMap[user]; ok {
-		return u[pub]
+// ensureTarget makes sure the nested maps exist for the given SNI.
+// Idempotent; called at install and drain time.
+func (s *shadowState) ensureTarget(sni targetSNI) {
+	if _, ok := s.agMapByTarget[sni]; !ok {
+		s.agMapByTarget[sni] = make(map[string]map[keys.DHPublicKey][]shadowGrant)
+	}
+	if _, ok := s.keyStoreByTarget[sni]; !ok {
+		s.keyStoreByTarget[sni] = make(map[keys.DHPublicKey]bool)
+	}
+}
+
+func (s *shadowState) bucket(sni targetSNI, user string, pub keys.DHPublicKey) []shadowGrant {
+	if tgt, ok := s.agMapByTarget[sni]; ok {
+		if u, ok := tgt[user]; ok {
+			return u[pub]
+		}
 	}
 	return nil
 }
@@ -128,6 +184,12 @@ type op struct {
 	ttl       time.Duration
 	d         time.Duration // for advanceClock
 	sessIdx   int           // for checkCmd / checkShell
+	// Phase B: target routing. Both default to 0 (= first target, the
+	// "primary" SNI) when the op doesn't care. For opAddGrant,
+	// intentTargetIdx and installTargetIdx may differ — that's the
+	// INV-C trigger.
+	installTargetIdx int
+	intentTargetIdx  int
 }
 
 func (o op) String() string {
@@ -137,18 +199,24 @@ func (o op) String() string {
 		if o.grantType == authgrants.Shell {
 			gt = "shell"
 		}
-		return fmt.Sprintf("addGrant(user=%s, pub=#%d, type=%s, cmd=%q, ttl=%s)",
-			o.user, o.pubIdx, gt, o.cmd, o.ttl)
+		if o.intentTargetIdx != o.installTargetIdx {
+			return fmt.Sprintf("addGrant(user=%s, pub=#%d, type=%s, cmd=%q, ttl=%s, installAt=#%d, intentFor=#%d)",
+				o.user, o.pubIdx, gt, o.cmd, o.ttl,
+				o.installTargetIdx, o.intentTargetIdx)
+		}
+		return fmt.Sprintf("addGrant(user=%s, pub=#%d, type=%s, cmd=%q, ttl=%s, target=#%d)",
+			o.user, o.pubIdx, gt, o.cmd, o.ttl, o.installTargetIdx)
 	case opAdvanceClock:
 		return fmt.Sprintf("advanceClock(%s)", o.d)
 	case opDrain:
-		return fmt.Sprintf("drainGrants(user=%s, pub=#%d)", o.user, o.pubIdx)
+		return fmt.Sprintf("drainGrants(user=%s, pub=#%d, target=#%d)",
+			o.user, o.pubIdx, o.installTargetIdx)
 	case opCheckCmd:
 		return fmt.Sprintf("checkCmd(sess=%d, cmd=%q)", o.sessIdx, o.cmd)
 	case opCheckShell:
 		return fmt.Sprintf("checkShell(sess=%d)", o.sessIdx)
 	case opReaddKey:
-		return fmt.Sprintf("readdKey(pub=#%d)", o.pubIdx)
+		return fmt.Sprintf("readdKey(pub=#%d, target=#%d)", o.pubIdx, o.installTargetIdx)
 	}
 	return "unknown"
 }
@@ -156,20 +224,43 @@ func (o op) String() string {
 // ---------- Trace runner ----------
 
 type runner struct {
-	t     *testing.T
-	seed  uint64
-	rng   *rand.Rand
-	srv   *HopServer
+	t      *testing.T
+	seed   uint64
+	rng    *rand.Rand
 	shadow *shadowState
 
 	// Fixed pools so the RNG's output is small-integer indices.
 	users []string
 	pubs  []keys.DHPublicKey
 
+	// Phase B: a pool of distinct target SNIs, each backed by its own
+	// real HopServer. The install op picks (intentTargetIdx,
+	// installTargetIdx) separately; a mismatch triggers INV-C.
+	targets      []targetSNI
+	serversBySNI map[targetSNI]*HopServer
+
 	// Sessions created by drain ops (shadowed too, in shadow.sessions).
 	sessions []*hopSession
 
 	trace []op
+
+	// Paper-invariant (Phase A) tracking. Findings are collected on every
+	// firing; strictPaper=true promotes each to a panic so the trace fails
+	// deterministically with the full trace in hand for repro.
+	strictPaper   bool
+	paperFindings []paperFinding
+}
+
+// primaryServer returns the HopServer for the first target in the
+// pool. Convenience alias used by legacy single-target call sites.
+func (r *runner) primaryServer() *HopServer { return r.serversBySNI[r.targets[0]] }
+
+// paperFinding tags a single firing of a paper-level invariant at a
+// specific op in the trace. One trace may produce many.
+type paperFinding struct {
+	inv    string // "INV-A" | "INV-B" | "INV-F"
+	opIdx  int    // index into runner.trace at firing
+	detail string
 }
 
 func newRunner(t *testing.T, seed uint64) *runner {
@@ -183,15 +274,46 @@ func newRunner(t *testing.T, seed uint64) *runner {
 		pubs[i] = l2TestPubKey()
 	}
 
-	srv := newTestServer(t)
+	// Phase B: two targets with distinct SNIs is the minimum size that
+	// makes INV-C non-trivial. Adding more raises the mismatch rate
+	// but drowns the characterization; keep at 2 unless a future
+	// phase needs more.
+	targets := []targetSNI{
+		targetSNI("target-a"),
+		targetSNI("target-b"),
+	}
+	serversBySNI := make(map[targetSNI]*HopServer, len(targets))
+	shadow := newShadowState()
+	for _, sni := range targets {
+		serversBySNI[sni] = newTestServer(t)
+		shadow.ensureTarget(sni)
+	}
+
 	return &runner{
-		t:      t,
-		seed:   seed,
-		rng:    rng,
-		srv:    srv,
-		shadow: newShadowState(),
-		users:  users,
-		pubs:   pubs,
+		t:            t,
+		seed:         seed,
+		rng:          rng,
+		shadow:       shadow,
+		users:        users,
+		pubs:         pubs,
+		targets:      targets,
+		serversBySNI: serversBySNI,
+		strictPaper:  os.Getenv("CHECK_PAPER_INV") != "",
+	}
+}
+
+// flagPaper records a paper-invariant firing. Under strictPaper, the
+// firing panics via the same channel as M1–M6 so run() captures the
+// trace for repro. Otherwise the finding is accumulated and the trace
+// continues — this lets one sweep tally per-INV rates instead of
+// surfacing only the first firing per seed.
+func (r *runner) flagPaper(inv, msg string, args ...any) {
+	detail := fmt.Sprintf(msg, args...)
+	r.paperFindings = append(r.paperFindings, paperFinding{
+		inv: inv, opIdx: len(r.trace) - 1, detail: detail,
+	})
+	if r.strictPaper {
+		panic(fmt.Sprintf("PAPER INVARIANT VIOLATION: %s: %s", inv, detail))
 	}
 }
 
@@ -228,6 +350,10 @@ func (r *runner) genOp() op {
 	o := op{kind: kind}
 	o.user = r.users[r.rng.IntN(len(r.users))]
 	o.pubIdx = r.rng.IntN(len(r.pubs))
+	o.installTargetIdx = r.rng.IntN(len(r.targets))
+	// For non-install ops the intent idx is unused; default to install
+	// idx so the String() form is clean.
+	o.intentTargetIdx = o.installTargetIdx
 
 	switch kind {
 	case opAddGrant:
@@ -241,6 +367,12 @@ func (r *runner) genOp() op {
 		// TTL between 10s and 20m. Some expire during trace, some don't.
 		ttls := []time.Duration{10 * time.Second, 1 * time.Minute, 5 * time.Minute, 20 * time.Minute}
 		o.ttl = ttls[r.rng.IntN(len(ttls))]
+		// Phase B: ~10% of installs carry a cross-target Intent. Picks
+		// a DIFFERENT target for the Intent's TargetSNI than the one
+		// AddAuthGrant is called on — this is the direct INV-C trigger.
+		if len(r.targets) >= 2 && r.rng.IntN(10) == 0 {
+			o.intentTargetIdx = (o.installTargetIdx + 1 + r.rng.IntN(len(r.targets)-1)) % len(r.targets)
+		}
 	case opAdvanceClock:
 		ds := []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
 		o.d = ds[r.rng.IntN(len(ds))]
@@ -265,13 +397,16 @@ func (r *runner) genOp() op {
 
 func (r *runner) genAddGrantFallback() op {
 	cmds := []string{"ls", "date", "whoami", "cat-a"}
+	tgt := r.rng.IntN(len(r.targets))
 	return op{
-		kind:      opAddGrant,
-		user:      r.users[r.rng.IntN(len(r.users))],
-		pubIdx:    r.rng.IntN(len(r.pubs)),
-		grantType: authgrants.Command,
-		cmd:       cmds[r.rng.IntN(len(cmds))],
-		ttl:       5 * time.Minute,
+		kind:             opAddGrant,
+		user:             r.users[r.rng.IntN(len(r.users))],
+		pubIdx:           r.rng.IntN(len(r.pubs)),
+		grantType:        authgrants.Command,
+		cmd:              cmds[r.rng.IntN(len(cmds))],
+		ttl:              5 * time.Minute,
+		installTargetIdx: tgt,
+		intentTargetIdx:  tgt,
 	}
 }
 
@@ -292,44 +427,86 @@ func (r *runner) exec(o op) {
 		r.execCheckShell(o)
 	case opReaddKey:
 		pub := r.pubs[o.pubIdx]
-		r.srv.keyStore.AddKey(pub)
-		r.shadow.keyStore[pub] = true
+		sni := r.targets[o.installTargetIdx]
+		r.serversBySNI[sni].keyStore.AddKey(pub)
+		r.shadow.ensureTarget(sni)
+		r.shadow.keyStoreByTarget[sni][pub] = true
 	}
 }
 
 func (r *runner) execAddGrant(o op) {
 	pub := r.pubs[o.pubIdx]
 	exp := thunks.TimeNow().Add(o.ttl)
+	installSNI := r.targets[o.installTargetIdx]
+	intentSNI := r.targets[o.intentTargetIdx]
+	srv := r.serversBySNI[installSNI]
+
+	// INV-C (Phase B): the Intent's TargetSNI should match the target
+	// the grant actually lands at. Fired before INV-A so the ordering
+	// is "wire-level finding first, then state-level duplicate check."
+	if intentSNI != installSNI {
+		r.flagPaper("INV-C",
+			"grant installed at target=%q from Intent targeting SNI=%q (user=%s pub=#%d type=%v cmd=%q)",
+			installSNI, intentSNI, o.user, o.pubIdx, o.grantType, o.cmd)
+	}
+
+	// INV-A (Phase A): no two concurrently-live grants should share
+	// (user, pub, grantType, cmd) at the install target. Scoped to the
+	// install target's bucket; cross-target duplicates are a separate
+	// concern already covered by INV-C.
+	r.shadow.ensureTarget(installSNI)
+	if bucket, ok := r.shadow.agMapByTarget[installSNI][o.user]; ok {
+		for _, existing := range bucket[pub] {
+			sameKind := existing.grantType == o.grantType
+			sameCmd := existing.cmd == o.cmd
+			if sameKind && sameCmd && thunks.TimeNow().Before(existing.expTime) {
+				r.flagPaper("INV-A",
+					"duplicate live grant at target=%q (user=%s pub=#%d type=%v cmd=%q existingExp=%v newExp=%v)",
+					installSNI, o.user, o.pubIdx, o.grantType, o.cmd, existing.expTime, exp)
+				break
+			}
+		}
+	}
+
 	intent := authgrants.Intent{
 		GrantType:      o.grantType,
 		TargetPort:     7777,
 		StartTime:      thunks.TimeNow(),
 		ExpTime:        exp,
-		TargetSNI:      certs.RawStringName("target"),
+		TargetSNI:      certs.RawStringName(string(intentSNI)),
 		TargetUsername: o.user,
 		DelegateCert:   l2TestCert(pub),
 		AssociatedData: authgrants.GrantData{
 			CommandGrantData: authgrants.CommandGrantData{Cmd: o.cmd},
 		},
 	}
-	r.srv.agMap.AddAuthGrant(&intent, authgrants.PrincipalID(NoSession))
-	r.srv.keyStore.AddKey(pub)
+	srv.agMap.AddAuthGrant(&intent, authgrants.PrincipalID(NoSession))
+	srv.keyStore.AddKey(pub)
 
-	if _, ok := r.shadow.agMap[o.user]; !ok {
-		r.shadow.agMap[o.user] = make(map[keys.DHPublicKey][]shadowGrant)
+	// Shadow mirror on the install-target bucket.
+	if _, ok := r.shadow.agMapByTarget[installSNI][o.user]; !ok {
+		r.shadow.agMapByTarget[installSNI][o.user] = make(map[keys.DHPublicKey][]shadowGrant)
 	}
-	r.shadow.agMap[o.user][pub] = append(r.shadow.agMap[o.user][pub],
-		shadowGrant{grantType: o.grantType, cmd: o.cmd, expTime: exp})
-	r.shadow.keyStore[pub] = true
+	r.shadow.agMapByTarget[installSNI][o.user][pub] = append(
+		r.shadow.agMapByTarget[installSNI][o.user][pub],
+		shadowGrant{
+			grantType: o.grantType,
+			cmd:       o.cmd,
+			expTime:   exp,
+			prov:      grantProvenance{intentSNI: intentSNI},
+		})
+	r.shadow.keyStoreByTarget[installSNI][pub] = true
 }
 
 func (r *runner) execDrain(o op) {
 	pub := r.pubs[o.pubIdx]
-	acts, err := r.srv.AuthorizeKeyAuthGrant(o.user, pub)
+	sni := r.targets[o.installTargetIdx]
+	srv := r.serversBySNI[sni]
+	acts, err := srv.AuthorizeKeyAuthGrant(o.user, pub)
 
-	expected := r.shadow.bucket(o.user, pub)
+	expected := r.shadow.bucket(sni, o.user, pub)
 
-	// M1: drain returns exactly the shadow bucket.
+	// M1: drain returns exactly the shadow bucket (at this target).
 	if len(expected) == 0 {
 		r.require(err != nil && strings.Contains(err.Error(), "no authgrant"),
 			"M1: drain on empty bucket must error; got err=%v len(acts)=%d",
@@ -351,15 +528,19 @@ func (r *runner) execDrain(o op) {
 		// Characterization: was the grant expired at drain time?
 		if thunks.TimeNow().After(sg.expTime) {
 			r.shadow.expiredDrained++
+			// INV-B (Phase A): drain yielded an expired grant.
+			r.flagPaper("INV-B",
+				"drain returned expired grant at target=%q (user=%s pub=#%d type=%v cmd=%q exp=%v now=%v)",
+				sni, o.user, o.pubIdx, sg.grantType, sg.cmd, sg.expTime, thunks.TimeNow())
 		}
 	}
 	// Clear shadow bucket.
-	delete(r.shadow.agMap[o.user], pub)
+	delete(r.shadow.agMapByTarget[sni][o.user], pub)
 
-	// M2: keystore drops pub.
-	r.require(!keyStillInStore(r.srv, pub),
-		"M2: pub must be removed from keystore post-drain")
-	delete(r.shadow.keyStore, pub)
+	// M2: keystore drops pub (at this target).
+	r.require(!keyStillInStore(srv, pub),
+		"M2: pub must be removed from keystore post-drain at target=%q", sni)
+	delete(r.shadow.keyStoreByTarget[sni], pub)
 
 	// Create a shadow + real session so later checkCmd/Shell ops can hit it.
 	id := r.shadow.nextID
@@ -368,9 +549,11 @@ func (r *runner) execDrain(o op) {
 	copy(shadowActs, expected)
 	r.shadow.sessions = append(r.shadow.sessions, &shadowSession{
 		id: id, user: o.user, pub: pub, actions: shadowActs,
+		originSNI: sni,
+		cmdHits:   make(map[string]int),
 	})
 	r.sessions = append(r.sessions, &hopSession{
-		server:            r.srv,
+		server:            srv,
 		user:              o.user,
 		usingAuthGrant:    true,
 		authorizedActions: acts,
@@ -414,6 +597,17 @@ func (r *runner) execCheckCmd(o op) {
 	r.require(len(sess.authorizedActions) == beforeLen-1,
 		"M3: successful checkCmd must shrink by 1 (real %d → %d)",
 		beforeLen, len(sess.authorizedActions))
+	// INV-F (Phase A): count successful checkCmd per cmd on this session.
+	// ≥ 2 means the session held (and consumed) multiple authorizations
+	// for the same action — the per-action-is-one-grant semantic the
+	// paper assumes is falsified. This is the consume-side signature of
+	// INV-A at L2.
+	ss.cmdHits[o.cmd]++
+	if ss.cmdHits[o.cmd] == 2 {
+		r.flagPaper("INV-F",
+			"session=%d produced %d successful checkCmd(%q) — per-action semantics falsified",
+			ss.id, ss.cmdHits[o.cmd], o.cmd)
+	}
 	// Was this success on an expired grant? Shouldn't be — M3 says live.
 	// We already filtered by ExpTime above, so this branch is unreachable
 	// in the shadow; if it fires, that's a finding.
@@ -514,6 +708,8 @@ func TestExploration200x8(t *testing.T) {
 	totalExpiredDrained := 0
 	totalExpiredCmdAttempts := 0
 
+	paper := newPaperTally()
+
 	for i := 0; i < numTraces; i++ {
 		seed := baseSeed ^ uint64(i)*0x9E3779B97F4A7C15 // Weyl step
 
@@ -535,6 +731,7 @@ func TestExploration200x8(t *testing.T) {
 			}
 			totalExpiredDrained += r.shadow.expiredDrained
 			totalExpiredCmdAttempts += r.shadow.expiredCheckCmdAttempts
+			paper.record(seed, r.paperFindings)
 		}()
 	}
 
@@ -543,6 +740,7 @@ func TestExploration200x8(t *testing.T) {
 	// random stream exercised them, not a new finding.
 	t.Logf("characterization: %d traces × %d ops, expired-drained=%d expired-cmd-attempts=%d",
 		numTraces, traceLen, totalExpiredDrained, totalExpiredCmdAttempts)
+	paper.logSummary(t, numTraces, traceLen)
 }
 
 // TestExplorationReplaySeed reproduces a single seed. Set RANDOM_SEED
@@ -569,6 +767,13 @@ func TestExplorationReplaySeed(t *testing.T) {
 	if violation != "" {
 		t.Fatalf("seed=0x%x violated: %s", seed, violation)
 	}
+	if len(r.paperFindings) > 0 {
+		var sb strings.Builder
+		for _, f := range r.paperFindings {
+			fmt.Fprintf(&sb, "  op[%d] %s: %s\n", f.opIdx, f.inv, f.detail)
+		}
+		t.Logf("paper findings (%d):\n%s", len(r.paperFindings), sb.String())
+	}
 }
 
 // TestExplorationStressLong — a longer-run variant that uses larger
@@ -584,6 +789,7 @@ func TestExplorationStressLong(t *testing.T) {
 	var baseSeed uint64 = 0xdeadbeef
 
 	violations := []uint64{}
+	paper := newPaperTally()
 	for i := 0; i < numTraces; i++ {
 		seed := baseSeed ^ uint64(i)*0x9E3779B97F4A7C15
 		func() {
@@ -595,11 +801,73 @@ func TestExplorationStressLong(t *testing.T) {
 				violations = append(violations, seed)
 				t.Logf("seed=0x%x: %s\n%s", seed, v, r.replay())
 			}
+			paper.record(seed, r.paperFindings)
 		}()
 	}
+	paper.logSummary(t, numTraces, traceLen)
 	if len(violations) > 0 {
 		sort.Slice(violations, func(i, j int) bool { return violations[i] < violations[j] })
 		t.Fatalf("%d violating seeds (first 10: %v)", len(violations),
 			violations[:min(10, len(violations))])
 	}
+}
+
+// ---------- Paper-invariant tally (Phase A) ----------
+
+// paperTally aggregates INV-A/B/F findings across a sweep. It tracks
+// both raw firings (total count) and trace coverage (# distinct seeds
+// where each INV fired at least once), plus the first seed that fired
+// each INV so a repro is one copy-paste away.
+type paperTally struct {
+	firings      map[string]int
+	coveredSeeds map[string]map[uint64]struct{}
+	firstSeed    map[string]uint64
+}
+
+func newPaperTally() *paperTally {
+	return &paperTally{
+		firings:      make(map[string]int),
+		coveredSeeds: make(map[string]map[uint64]struct{}),
+		firstSeed:    make(map[string]uint64),
+	}
+}
+
+func (p *paperTally) record(seed uint64, findings []paperFinding) {
+	seen := make(map[string]bool)
+	for _, f := range findings {
+		p.firings[f.inv]++
+		if _, ok := p.coveredSeeds[f.inv]; !ok {
+			p.coveredSeeds[f.inv] = make(map[uint64]struct{})
+		}
+		if !seen[f.inv] {
+			p.coveredSeeds[f.inv][seed] = struct{}{}
+			seen[f.inv] = true
+		}
+		if _, had := p.firstSeed[f.inv]; !had {
+			p.firstSeed[f.inv] = seed
+		}
+	}
+}
+
+func (p *paperTally) logSummary(t *testing.T, traces, traceLen int) {
+	t.Helper()
+	invs := []string{"INV-A", "INV-B", "INV-C", "INV-F"}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "paper invariants over %d traces × %d ops:", traces, traceLen)
+	any := false
+	for _, inv := range invs {
+		fires := p.firings[inv]
+		cover := len(p.coveredSeeds[inv])
+		if fires == 0 {
+			fmt.Fprintf(&sb, "\n  %s: 0 firings", inv)
+			continue
+		}
+		any = true
+		fmt.Fprintf(&sb, "\n  %s: %d firings across %d/%d traces (first seed=0x%x)",
+			inv, fires, cover, traces, p.firstSeed[inv])
+	}
+	if !any {
+		fmt.Fprintf(&sb, "\n  (all clean)")
+	}
+	t.Log(sb.String())
 }
