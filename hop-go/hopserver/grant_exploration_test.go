@@ -851,7 +851,7 @@ func (p *paperTally) record(seed uint64, findings []paperFinding) {
 
 func (p *paperTally) logSummary(t *testing.T, traces, traceLen int) {
 	t.Helper()
-	invs := []string{"INV-A", "INV-B", "INV-C", "INV-F"}
+	invs := []string{"INV-A", "INV-B", "INV-C", "INV-E", "INV-F", "INV-G"}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "paper invariants over %d traces × %d ops:", traces, traceLen)
 	any := false

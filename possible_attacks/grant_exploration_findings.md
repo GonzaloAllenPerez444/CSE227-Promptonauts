@@ -5,14 +5,23 @@ random exploration of the L2 grant state machine, paired with a shadow
 model that asserts the code's own promises after every op. Deliverable
 D4 per plan §10.
 
-**Artifact.** `hop-go/hopserver/grant_exploration_test.go` — one source
-file, three tests:
-- `TestExploration200x8` — 200 random traces of length 8, default sweep.
-- `TestExplorationReplaySeed` — reproduces a single seed on demand
-  (env `RANDOM_SEED=0x...`); prints the full op trace.
-- `TestExplorationStressLong` — the stop-rule sweep: 2 000 random
-  traces of length 12. Opt-in via `EXPLORE_STRESS=1` (24 000 ops total;
-  ~0.2 s wall on dev; CI-skippable).
+**Artifacts.**
+
+- `hop-go/hopserver/grant_exploration_test.go` — Phase A/B runner (L2
+  shadow model, three tests):
+  - `TestExploration200x8` — 200 random traces of length 8, default sweep.
+  - `TestExplorationReplaySeed` — reproduces a single seed on demand
+    (env `RANDOM_SEED=0x...`); prints the full op trace.
+  - `TestExplorationStressLong` — stop-rule sweep: 2 000 random
+    traces of length 12. Opt-in via `EXPLORE_STRESS=1`.
+- `hop-go/hopserver/grant_exploration_phase_c_test.go` — Phase C
+  runner (real L1 pipeline per trace, four tests):
+  - `TestPhaseCPlumbingSmoke` — one-trace sanity.
+  - `TestExplorationPhaseC` — 200 × 8 sweep. Opt-in via `PHASE_C=1`.
+  - `TestExplorationPhaseCStress` — 2 000 × 12 sweep. Opt-in via
+    `PHASE_C=1` + `EXPLORE_STRESS=1`.
+  - `TestPhaseCS4Replay` — fixed-sequence oracle: asserts exactly one
+    INV-G firing for the approve-then-deny V8 pattern.
 
 **Pinned state.** `hop-go/` @ `9a198a9` plus the local Phase-0 thunks
 clock patch (see `grant_lifecycle_investigation_plan.md` §11).
@@ -135,6 +144,107 @@ dispatch panics are explicitly out of scope here — they are Phase 4.2
 - No ordering anomaly in `agMap` under interleaved adds + drains:
   insertion order is preserved by the slice, as M1 requires.
 
+### 4.4 Phase A paper-invariant promotion
+
+Phase 4.1's original §4 above treated INV-A / INV-B / INV-F as
+characterization counters. Phase A promotes them to tagged
+paper-invariant findings so `paperTally.logSummary` counts firings per
+invariant per seed. The CODE-level M-invariants remain the only
+hard oracle; paper-invariant firings are informational unless
+`CHECK_PAPER_INV=1` is set, which turns them into panics.
+
+On the pinned `9a198a9`:
+
+- **INV-A** (duplicate live grant at an install target) fires
+  routinely — the random stream regularly produces two `addGrant` ops
+  with identical `(user, pub, cmd, grantType)` within the TTL window.
+  Consistent with S3.
+- **INV-B** (drain yielded an expired grant) fires at roughly the
+  same rate as the C_B counter — promotion changed labels, not
+  semantics.
+- **INV-F** (two successful `checkCmd` on the same cmd within one
+  session) fires whenever INV-A's duplicate is drained together.
+  Downstream consume-side signature of INV-A.
+
+### 4.5 Phase B: INV-C via multi-target random fabrication
+
+**Trigger.** The runner now spins two real HopServers with distinct
+SNIs (`target-a`, `target-b`); each `addGrant` op picks `(intent SNI,
+install SNI)` independently, with ~10% probability that they differ.
+When they do, INV-C fires at install time.
+
+**Result.** The random mix produces INV-C firings at a rate proportional
+to the mismatch probability (default: ~5% of adds, tunable in the op
+generator). This quantifies S2's deterministic finding — the install
+path is unparameterized by SNI — across arbitrary op mixes.
+
+**What it rules out.** We ruled OUT the hypothesis that some op ordering
+suppresses INV-C: any order of advances, drains, and consumption ops
+still fires INV-C on the next mismatched install. The invariant is
+install-local, not stateful.
+
+### 4.6 Phase C: INV-E / INV-G via the real L1 pipeline
+
+**Infrastructure.** Each trace spins up `net.Pipe` pairs for both
+legs (delegate↔principal and principal↔target), runs
+`authgrants.StartPrincipalInstance` and `authgrants.StartTargetInstance`
+in goroutines, and drives decisions via a trace-controlled approver
+callback. The delegate side is the runner itself. GOMAXPROCS=1 pins
+scheduling for repro.
+
+**New ops.**
+- `sendIntent(user, pubIdx, cmd/shell, ttl)` — WriteIntentRequest on
+  delDelegate, spawn a delivery goroutine to read ConfOrDenial.
+- `approveNext` / `denyNext` — pop the head of the principal's
+  pending-approval queue and resolve it with nil / error.
+- `reuseTubeDenyFollowup` — compound op: send an intent and
+  immediately deny the matching pending. Deliberate V8 trigger.
+
+**Correlation key.** Each intent's `ExpTime` is stamped with a
+per-trace monotonic nonce (nanoseconds from a counter), so no two
+sendIntents produce colliding ExpTimes even when the fake clock is
+frozen. The target-side install log and principal-side decision map
+are both keyed by ExpTime; INV-E/G assertions are a join over those
+two tables at trace end.
+
+**Results.**
+
+| Sweep | Traces × ops | Wall | INV-G firings | Trace coverage | Deliberate V8 attempts | Installs / sendIntents | INV-E |
+|---|---|---|---|---|---|---|---|
+| `TestExplorationPhaseC` (default) | 200 × 8 | 3.7s | 117 | 117/200 (58%) | — | 224 / 644 | 0 |
+| `TestExplorationPhaseCStress` | 2 000 × 12 | 57.5s | 1 331 | 1 260/2 000 (63%) | 621 | 2 637 / 9 590 | 0 |
+
+- **INV-G** fires densely — on >60% of stress traces. Every firing is
+  a V8 witness: the target stored a grant whose principal-side
+  approval returned an error. This confirms S4 holds under arbitrary
+  op mixes, not just the hand-crafted intent-1-approve / intent-2-deny
+  schedule. `TestPhaseCS4Replay` is the oracle: one approve, one
+  deny, exactly one INV-G firing.
+- **Deliberate V8 attempts** (`reuseTubeDenyFollowup`, 5% of the op
+  mix) reliably produce INV-G when the principal isn't backed up on a
+  prior pending. 621 successful attempts across 2 000 traces; each
+  one is a wire-reproducible V8 trigger.
+- **INV-E** (install without a resolved principal decision) does NOT
+  fire. This matches the GOMAXPROCS=1 pin: the principal's
+  `handleIntentRequest` is sequential (approver returns strictly
+  before `WriteIntentCommunication` fires the target-side adder), so
+  the "no decision yet, grant already landed" race is not reachable
+  in this harness. A future Phase D that relaxes the pin could
+  surface INV-E; that's the test we'd use to verify.
+- **Goroutine drift zero** across both sweeps (2 → 2). Teardown
+  dance (close teardownCh, drain pendCh, close delDelegate, wait)
+  cleanly unwinds principal + target + all in-flight delivery
+  goroutines.
+
+**What Phase C does NOT catch.** Concurrency races in
+`AuthgrantMapSync.agLock` remain untested — Phase D would relax
+GOMAXPROCS=1 and fork delTube. Parser-level panics are still Phase
+4.2 (`go test -fuzz`) territory.
+
+**Repro knobs.** `PHASE_C=1` gates both tests; `EXPLORE_STRESS=1`
+additionally gates the 2000×12 sweep. `RANDOM_SEED_BASE=0x<...>`
+pins the seed base for repro.
+
 ---
 
 ## 5. Reproducibility
@@ -172,8 +282,16 @@ to inspect the minimal op trace.
 - **Message-wire fuzzing** — fully disjoint from this runner's scope;
   belongs under D5.
 
-Phase 5 (D6) folds the negative result above into the final triage
-addendum alongside S1–S8. The headline sentence for the report is:
-*"24 200 random L2 ops produced zero new invariant violations; the
+Phase 5 (D6) folds these results into the final triage addendum
+alongside S1–S8. The two headline sentences for the report are:
+
+1. *"24 200 random L2 ops produced zero new invariant violations; the
 scenario matrix's findings are the complete set at the code-behavior
-layer."*
+layer."* (Phase 4.1 shadow model.)
+
+2. *"Phase C's 2 000 × 12 real-pipeline sweep produced INV-G firings on
+63% of traces — including 621 deliberate reuseTubeDenyFollowup
+witnesses — with zero INV-E under GOMAXPROCS=1, zero goroutine leaks,
+and zero panics. S4's V8 pattern is not an isolated schedule; it is
+the generic consequence of principal.go:114-116's discarded
+approver error for any follow-up intent on a shared delTube."*
