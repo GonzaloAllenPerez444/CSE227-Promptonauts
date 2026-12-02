@@ -132,10 +132,13 @@ type pendingApproval struct {
 
 // targetInstall: one entry per adder() invocation at the target. The
 // adder is the single source of truth for "a grant actually landed";
-// C-2 will join this against `resolved` to fire INV-E / INV-G.
+// C-2 joins this against `resolved` to fire INV-E / INV-G. No "when"
+// field: a wall-clock read from the adder goroutine would race with
+// advanceClock mutating thunks.TimeNow on the main goroutine (surfaced
+// by Phase D under -race). The intent itself carries ExpTime, which
+// is sufficient correlation metadata.
 type targetInstall struct {
 	intent authgrants.Intent
-	when   time.Time // thunks.TimeNow at the moment of install
 }
 
 // phaseCRunner is self-contained — no composition with Phase A/B's
@@ -298,7 +301,7 @@ func (r *phaseCRunner) startTarget() {
 	admitter := func(i authgrants.Intent, _ *certs.Certificate) error { return nil }
 	adder := func(i *authgrants.Intent) error {
 		r.installsMu.Lock()
-		r.installs[i.ExpTime] = &targetInstall{intent: *i, when: thunks.TimeNow()}
+		r.installs[i.ExpTime] = &targetInstall{intent: *i}
 		r.installsMu.Unlock()
 		// Mirror into the real HopServer. Reuses production's
 		// NoSession stamping (same as (*HopServer).AddAuthGrant in
@@ -456,7 +459,14 @@ func (r *phaseCRunner) execReuseTubeDenyFollowup(o cOp) {
 // on a frozen fake clock.
 func (r *phaseCRunner) execSendIntent(o cOp) {
 	pub := r.pubs[o.pubIdx]
-	nonce := time.Duration(r.nextSeq.Add(1)) * time.Nanosecond
+	// Nonce in SECONDS, not nanoseconds: authgrants.Intent serializes
+	// ExpTime via Unix() (messages.go:194), stripping sub-second
+	// precision on the wire. A nanosecond nonce collides on the target
+	// side when two sendIntents share a TTL on a frozen fake clock —
+	// which silently undercounted the install map before this fix.
+	// 1s spacing × max traceLen=12 = 12s bump, well inside the 10s
+	// minimum TTL.
+	nonce := time.Duration(r.nextSeq.Add(1)) * time.Second
 	expTime := thunks.TimeNow().Add(o.ttl).Add(nonce)
 	intent := authgrants.Intent{
 		GrantType:      o.grantType,

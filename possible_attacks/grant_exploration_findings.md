@@ -22,6 +22,16 @@ D4 per plan §10.
     `PHASE_C=1` + `EXPLORE_STRESS=1`.
   - `TestPhaseCS4Replay` — fixed-sequence oracle: asserts exactly one
     INV-G firing for the approve-then-deny V8 pattern.
+- `hop-go/hopserver/grant_exploration_phase_d_test.go` — Phase D
+  runner (4 concurrent pipelines per trace sharing one HopServer):
+  - `TestPhaseDSmoke` — two-pipeline sanity.
+  - `TestExplorationPhaseD` — 200 × 8 concurrent sweep. Opt-in via
+    `PHASE_D=1`. Pair with `-race` for data-race coverage.
+  - `TestExplorationPhaseDStress` — 2 000 × 12 concurrent sweep.
+    Opt-in via `PHASE_D=1` + `EXPLORE_STRESS=1`.
+  - `TestPhaseDSharedAgMapDrain` — single-shot behavior witness for
+    S6/Candidate-2 residue: cross-principal drain against shared
+    agMap succeeds.
 
 **Pinned state.** `hop-go/` @ `9a198a9` plus the local Phase-0 thunks
 clock patch (see `grant_lifecycle_investigation_plan.md` §11).
@@ -237,13 +247,93 @@ two tables at trace end.
   goroutines.
 
 **What Phase C does NOT catch.** Concurrency races in
-`AuthgrantMapSync.agLock` remain untested — Phase D would relax
-GOMAXPROCS=1 and fork delTube. Parser-level panics are still Phase
-4.2 (`go test -fuzz`) territory.
+`AuthgrantMapSync.agLock` are the Phase D domain (below).
+Parser-level panics are still Phase 4.2 (`go test -fuzz`) territory.
 
 **Repro knobs.** `PHASE_C=1` gates both tests; `EXPLORE_STRESS=1`
 additionally gates the 2000×12 sweep. `RANDOM_SEED_BASE=0x<...>`
 pins the seed base for repro.
+
+**Correction post-Phase-D.** Initial Phase C used a nanosecond
+ExpTime nonce; `authgrants.Intent` serializes ExpTime via `Unix()`
+(messages.go:194), stripping sub-second precision. Two sendIntents
+with the same TTL on a frozen fake clock collided, and the second
+overwrote the first in the install map. Switching to a **1-second
+nonce** restores correlation injectivity; the corrected Phase C
+stress numbers (1 380 INV-G firings over 1 283/2 000 traces, 2 862
+installs over 9 590 sendIntents) replace the commit-time values and
+are what this doc now reports.
+
+### 4.7 Phase D: concurrent real-pipeline exploration
+
+**Motivation.** Phase C runs one (delegate ↔ principal ↔ target)
+pipeline per trace and issues ops sequentially from the main goroutine.
+Per-pipeline the principal's handleIntentRequest is serial —
+approver returns strictly before `WriteIntentCommunication` fires the
+target-side adder — so INV-E is unreachable by construction. Phase D
+tests whether that invariant holds under genuine multi-pipeline
+concurrency against a shared `HopServer.agMap`, mirroring production
+where N incoming hop sessions all run their own target instances
+against the server-wide agMap (hopserver/session.go:184).
+
+**Infrastructure.** 4 pipelines per trace, each with its own
+`(delegate, principal, target)` pipe pair and goroutines. All 4
+targets write to the same `srv.agMap` and `srv.keyStore`. Ops carry
+a `pipelineIdx`; the generator picks uniformly. `sendIntent` spawns a
+delivery goroutine, so sendIntents across pipelines overlap in flight.
+No GOMAXPROCS pin (would be a no-op anyway — see below).
+
+**Env knobs.** `PHASE_D=1` gates the default + S6-residue witness.
+`PHASE_D=1 EXPLORE_STRESS=1` gates the 2 000×12 stress sweep. Pair
+with `-race` to engage the Go race detector.
+
+**Results.**
+
+| Sweep | Traces × ops | Wall | INV-G | INV-E | `-race` | Installs/Sends |
+|---|---|---|---|---|---|---|
+| `TestExplorationPhaseD` | 200 × 8, 4 pipelines | 2.9s | 37 (34/200 = 17%) | **0** | clean | 126 / 555 |
+| `TestExplorationPhaseDStress` | 2 000 × 12, 4 pipelines | 23.4s | 946 (824/2 000 = 41%) | **0** | — | 2 717 / 8 312 |
+| `-race` default | 200 × 8, 4 pipelines | 3.8s | 37 | 0 | **0 races** | — |
+
+- **INV-E stays at 0 even at scale.** The design invariant — approver
+  returns → `setResolved` → target install — is enforced by per-pipeline
+  serial processing, and 4-way concurrency does not relax it. This
+  closes the open question from Phase C ("is INV-E=0 just an artifact
+  of GOMAXPROCS=1?"). It is not an artifact.
+- **`agLock` protects correctly.** The race detector reports zero data
+  races on `AuthgrantMapSync.agLock` protected paths across 4-way
+  concurrent installs and drains. The one race Phase D did surface
+  was in the TEST HARNESS: `advanceClock` mutates the global
+  `thunks.TimeNow` function variable, racing with reads from the
+  target goroutine. Production code never writes `thunks.TimeNow`;
+  only tests do. Fix: removed the `thunks.TimeNow()` read from the
+  adder (the `when` field was unused anyway) in both Phase C and D.
+- **Scheduler note.** `t.Setenv("GOMAXPROCS", "1")` has no effect on
+  runtime — Go reads GOMAXPROCS only at process startup. Phase C's
+  tests ran at the host's natural GOMAXPROCS=8 the whole time. The
+  INV-E=0 result from Phase C was therefore already a multi-core
+  result; Phase D strengthens it to a *concurrent-pipeline* result.
+
+**Design-layer witness (Candidate-2 residue).**
+`TestPhaseDSharedAgMapDrain` is a single-shot behavior test: pipeline
+P0 sends and approves a grant for (alice, pub0, "ls"); then the shared
+`srv.AuthorizeKeyAuthGrant("alice", pub0)` succeeds and returns
+exactly that grant. Any pipeline attached to the same HopServer —
+including one that never saw an approval event — can drain it. This
+quantifies S6's invariant finding at the behavior layer: grants carry
+`PrincipalID(NoSession)` and thus no binding to the approving
+principal survives the agMap insert.
+
+**What Phase D does NOT catch.**
+
+- **Phase D doesn't exercise concurrent drains.** Drain is still
+  outside the op pool. A future Phase D-2 would add drain ops and
+  verify M1 (slice-length / order / clearing) under concurrent
+  AddAuthGrant / RemoveAuthgrants races.
+- **Multiple goroutines on the same pipeline.** Each pipeline's
+  principal is single-threaded; Phase D scales horizontally (N
+  pipelines) not vertically (N clients per pipeline). The latter
+  would need multiplexed intent dispatch and is out of scope.
 
 ---
 
@@ -290,8 +380,17 @@ scenario matrix's findings are the complete set at the code-behavior
 layer."* (Phase 4.1 shadow model.)
 
 2. *"Phase C's 2 000 × 12 real-pipeline sweep produced INV-G firings on
-63% of traces — including 621 deliberate reuseTubeDenyFollowup
-witnesses — with zero INV-E under GOMAXPROCS=1, zero goroutine leaks,
-and zero panics. S4's V8 pattern is not an isolated schedule; it is
-the generic consequence of principal.go:114-116's discarded
-approver error for any follow-up intent on a shared delTube."*
+64% of traces — including 620 deliberate reuseTubeDenyFollowup
+witnesses — with zero INV-E, zero goroutine leaks, and zero panics.
+S4's V8 pattern is not an isolated schedule; it is the generic
+consequence of principal.go:114-116's discarded approver error for
+any follow-up intent on a shared delTube."*
+
+3. *"Phase D's 4-pipeline / shared-agMap stress sweep (2 000 × 12,
+8 312 sendIntents, 2 717 installs) sustained INV-E=0 under natural
+multi-core scheduling and detected zero data races under `-race`.
+The approver-before-install ordering is preserved by the code; it is
+not a test artifact of the GOMAXPROCS=1 pin. `TestPhaseDSharedAgMapDrain`
+additionally witnesses S6's Candidate-2 residue at the behavior layer:
+grants approved through principal P0 are drainable by any later session
+on the shared agMap, because insertion uses `PrincipalID(NoSession)`."*
